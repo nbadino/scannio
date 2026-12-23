@@ -179,6 +179,9 @@ pub fn detect_page(gray: &Gray, cfg: &DetectConfig) -> Option<Detection> {
     cands.extend(region.map(|q| (q, Method::Region)));
     cands.extend(ink.and_then(|b| text_region_candidate(&work, b)).map(|q| (q, Method::TextRegion)));
     cands.extend(bright.into_iter().map(|q| (q, Method::Paper)));
+    if let Some(q) = crate::spread::detect_single_page_quad(&work, cfg) {
+        cands.push((q, Method::Paper));
+    }
 
     // Bianco carta e livello tipico della scena, indipendenti dal candidato:
     // servono a capire se un lato sul bordo del fotogramma taglia carta.
@@ -962,6 +965,17 @@ fn bright_region(work: &Gray, thr: f32) -> Option<(Vec<P>, (usize, usize, usize,
 /// della piega, e la curvatura residua la corregge il dewarp per pagina.
 /// La soglia della regione si sceglie col punteggio a contrasto orientato.
 pub fn detect_spread(gray: &Gray, cfg: &DetectConfig) -> Option<Detection> {
+    if let Some(s) = crate::spread::detect_spread_detailed(gray, cfg) {
+        return Some(Detection {
+            quad: s.quad,
+            confidence: s.confidence,
+            method: Method::Paper,
+        });
+    }
+    detect_spread_legacy(gray, cfg)
+}
+
+fn detect_spread_legacy(gray: &Gray, cfg: &DetectConfig) -> Option<Detection> {
     let (small, scale) = downscale_to(gray, cfg.max_side);
     let work = gaussian_blur(&median3(&small), 1.1);
     let (w, h) = (work.w, work.h);
@@ -1059,8 +1073,9 @@ fn score_quad(q: &Quad, img: &Gray, cfg: &DetectConfig, scene: (f32, f32)) -> f3
     };
     let (paper, ground) = (mid(&mut ins), mid(&mut outs));
     // Tolleranza legata al contrasto reale: su scrivania chiara la carta
-    // differisce dal piano di pochi livelli e la soglia deve seguirla.
-    let tol = 15f32.max(0.5 * (paper - ground).abs());
+    // differisce dal piano di pochi livelli e la soglia deve seguirla, senza
+    // però accettare riflessi sulla scrivania in legno come carta.
+    let tol = 15f32.max(0.32 * (paper - ground).abs());
     // Per lato: (positivi, negativi, validi, campioni).
     let mut stats = [(0u32, 0u32, 0u32, 0u32); 4];
     // Per lato sul bordo dell'inquadratura: (campioni, con carta dentro).

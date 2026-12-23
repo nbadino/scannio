@@ -138,7 +138,14 @@ pub enum Load {
 }
 
 pub enum Msg {
-    Live { image: Rgb, quad: Option<Quad>, gutter: Option<[P; 2]>, guide: Guide, fps: f32 },
+    Live {
+        image: Rgb,
+        quad: Option<Quad>,
+        spread: Option<scannio_vision::SpreadDetection>,
+        gutter: Option<[P; 2]>,
+        guide: Guide,
+        fps: f32,
+    },
     CamReady(String),
     /// Il thread camera è passato da solo al modo Libro.
     BookDetected,
@@ -265,6 +272,8 @@ pub fn camera_thread(shared: Arc<Shared>, tx: Sender<Msg>, jobs: Sender<Job>, ct
     let mut trigger = Trigger::new();
     let mut lamp_applied: Option<bool> = None;
     let mut smoothed: Option<[P; 4]> = None;
+    let mut pending_jump: Option<[P; 4]> = None;
+    let mut smoothed_spread: Option<scannio_vision::SpreadDetection> = None;
     let mut prev = Instant::now();
     // Libro riconosciuto in modo Fogli: si passa a Libro da soli una volta;
     // se poi l'utente torna a Fogli, la scelta è sua.
@@ -322,12 +331,16 @@ pub fn camera_thread(shared: Arc<Shared>, tx: Sender<Msg>, jobs: Sender<Job>, ct
             book_declined = true;
         }
         let cfg = scannio_vision::DetectConfig::default();
+        let mut spread_det: Option<scannio_vision::SpreadDetection> = None;
         let mut det = if mode == Mode::Book {
-            scannio_vision::detect::detect_spread(&small, &cfg)
+            spread_det = scannio_vision::detect_spread_detailed(&small, &cfg).filter(|s| s.confidence >= 0.2);
+            spread_det
+                .as_ref()
+                .map(|s| Detection { quad: s.quad, confidence: s.confidence, method: scannio_vision::Method::Paper })
+                .or_else(|| scannio_vision::detect_page(&small, &cfg).filter(|d| d.confidence >= 0.2))
         } else {
-            scannio_vision::detect_page(&small, &cfg)
-        }
-        .filter(|d| d.confidence >= 0.2);
+            scannio_vision::detect_page(&small, &cfg).filter(|d| d.confidence >= 0.2)
+        };
         // Modo Fogli ma sotto c'è un libro aperto (riquadro orizzontale con la
         // piega in ombra al centro): si divide già da questo scatto.
         let mut mode = mode;
@@ -340,7 +353,12 @@ pub fn camera_thread(shared: Arc<Shared>, tx: Sender<Msg>, jobs: Sender<Job>, ct
                     mode = Mode::Book;
                     shared.ctl.lock().unwrap().mode = Mode::Book;
                     send(Msg::BookDetected);
-                    det = scannio_vision::detect::detect_spread(&small, &cfg).filter(|d| d.confidence >= 0.2).or(det);
+                    spread_det = scannio_vision::detect_spread_detailed(&small, &cfg).filter(|s| s.confidence >= 0.2);
+                    det = spread_det
+                        .as_ref()
+                        .map(|s| Detection { quad: s.quad, confidence: s.confidence, method: scannio_vision::Method::Paper })
+                        .or_else(|| scannio_vision::detect::detect_spread(&small, &cfg).filter(|d| d.confidence >= 0.2))
+                        .or(det);
                 }
             }
         }
@@ -362,7 +380,7 @@ pub fn camera_thread(shared: Arc<Shared>, tx: Sender<Msg>, jobs: Sender<Job>, ct
             let s = |p: P| P::new(p.x * k, p.y * k);
             let q = Quad::new(s(d.quad.tl), s(d.quad.tr), s(d.quad.br), s(d.quad.bl));
             let skin = skin_fraction(f, &q, mode == Mode::Book);
-            if skin > 0.005 {
+            if skin > 0.012 {
                 log::info!("scatto annullato: mano sulla pagina ({:.1}% pelle)", skin * 100.0);
                 trigger.reject_hand();
                 guide = Guide::Hand;
@@ -371,25 +389,67 @@ pub fn camera_thread(shared: Arc<Shared>, tx: Sender<Msg>, jobs: Sender<Job>, ct
         }
 
         // Filtro esponenziale: il riquadro mostrato non deve tremare.
-        let shown = det.as_ref().map(|d| {
-            let c = d.quad.corners();
-            let sm = match smoothed {
-                Some(p) if c.iter().zip(p.iter()).all(|(a, b)| a.dist(*b) < 8.0) => {
-                    std::array::from_fn(|i| p[i].lerp(c[i], 0.4))
-                }
-                _ => c,
+        let shown_spread = spread_det.map(|s| {
+            let sm = match &smoothed_spread {
+                Some(prev_s) if prev_s.max_vertex_delta(&s) < 10.0 => prev_s.lerp(&s, 0.35),
+                _ => s,
             };
-            smoothed = Some(sm);
-            Quad::new(sm[0], sm[1], sm[2], sm[3])
+            smoothed_spread = Some(sm.clone());
+            sm
+        });
+        if shown_spread.is_none() {
+            smoothed_spread = None;
+        }
+        let shown = shown_spread.as_ref().map(|s| s.quad).or_else(|| {
+            det.as_ref().map(|d| {
+                let c = d.quad.corners();
+                let sm = match smoothed {
+                    Some(p) => {
+                        let max_d = c.iter().zip(p.iter()).map(|(a, b)| a.dist(*b)).fold(0.0f32, f32::max);
+                        if max_d < 1.5 {
+                            pending_jump = None;
+                            p
+                        } else if max_d < 12.0 {
+                            pending_jump = None;
+                            std::array::from_fn(|i| p[i].lerp(c[i], 0.28))
+                        } else if let Some(pj) = pending_jump {
+                            // Conferma su 2 fotogrammi consecutivi prima di saltare
+                            // (scarta glitch isolati di un solo fotogramma).
+                            let pj_d = c.iter().zip(pj.iter()).map(|(a, b)| a.dist(*b)).fold(0.0f32, f32::max);
+                            if pj_d < 12.0 {
+                                pending_jump = None;
+                                c
+                            } else {
+                                pending_jump = Some(c);
+                                p
+                            }
+                        } else {
+                            pending_jump = Some(c);
+                            p
+                        }
+                    }
+                    None => {
+                        pending_jump = None;
+                        c
+                    }
+                };
+                smoothed = Some(sm);
+                Quad::new(sm[0], sm[1], sm[2], sm[3])
+            })
         });
         if det.is_none() {
             smoothed = None;
+            pending_jump = None;
         }
-        let gutter = if mode == Mode::Book { shown.as_ref().and_then(|q| gutter_line(&small, q)).map(|(g, _)| g) } else { None };
+        let gutter = if mode == Mode::Book && shown_spread.is_none() {
+            shown.as_ref().and_then(|q| gutter_line(&small, q)).map(|(g, _)| g)
+        } else {
+            None
+        };
         let now = Instant::now();
         let fps = 1.0 / now.duration_since(prev).as_secs_f32().max(1e-3);
         prev = now;
-        send(Msg::Live { image: pv.image.clone(), quad: shown, gutter, guide, fps });
+        send(Msg::Live { image: pv.image.clone(), quad: shown, spread: shown_spread, gutter, guide, fps });
 
         if let Some(frame) = frame {
             let (doc, replace, effect) = {
@@ -424,8 +484,9 @@ pub fn process_thread(shared: Arc<Shared>, rx: Receiver<Job>, tx: Sender<Msg>, c
     for job in rx {
         scanner.options.book = job.mode == Mode::Book;
         scanner.options.effect = job.effect;
-        // Il riscatto è voluto: niente filtro duplicati.
-        scanner.options.skip_duplicates = job.replace.is_none();
+        // La deduplica nello scatto automatico è già gestita da AutoCapture
+        // con NCC per tessere; qui non bisogna mai scartare pagine reali.
+        scanner.options.skip_duplicates = false;
         let t = Instant::now();
         // Originale (JPEG q95) in parallelo all'elaborazione, se la camera
         // non l'ha già salvato.

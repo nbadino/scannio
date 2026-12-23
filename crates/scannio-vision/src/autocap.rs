@@ -44,7 +44,7 @@ const GRID_H: usize = 60;
 /// Differenza di luminanza (0..255) oltre la quale un pixel "si muove".
 const DIFF: f32 = 12.0;
 /// Movimento solo dentro il quad per almeno questo tempo = mano sulla pagina.
-const HAND_MS: u64 = 600;
+const HAND_MS: u64 = 1200;
 /// Firma: miniatura del foglio, o di ciascuna metà dello spread.
 const SIG_SHEET: (usize, usize) = (128, 160);
 const SIG_HALF: (usize, usize) = (96, 128);
@@ -228,10 +228,10 @@ impl AutoCapture {
         if calm >= settle {
             self.in_only_since = None;
         }
-        // ponytail: una mano immobile per 3 x settle_ms sblocca il confronto
-        // (la carta che si assesta dopo la pagina girata muove solo "dentro"
-        // e non deve far perdere la pagina); la pelle la ferma il chiamante.
-        if self.rejected || (self.hand_hold && calm < 3 * settle) {
+        // Una mano immobile per settle + 150 ms sblocca il confronto (la carta
+        // che si assesta dopo la pagina girata muove solo "dentro" e non deve
+        // rallentare lo scatto); la pelle la ferma il chiamante.
+        if self.rejected || (self.hand_hold && calm < settle + 150) {
             step.state = AutoState::HandOnPage;
             return step;
         }
@@ -345,22 +345,31 @@ impl Signature {
         Some(Self { parts, w: pw, h: ph })
     }
 
-    /// `true` se **tutte** le parti sono cambiate (nei libri: entrambe le
-    /// pagine; una mano su una sola metà non basta).
+    /// `true` se tutte le parti con contenuto sono cambiate (almeno una parte
+    /// deve avere testo cambiato; una pagina bianca su entrambi gli spread è
+    /// neutra e non blocca lo scatto se l'altra pagina è nuova).
     fn differs(&self, old: &Signature, same_ncc: f32) -> bool {
-        self.parts.len() == old.parts.len()
-            && self
-                .parts
-                .iter()
-                .zip(&old.parts)
-                .all(|(a, b)| part_changed(a, b, self.w, self.h, same_ncc))
+        if self.parts.len() != old.parts.len() {
+            return false;
+        }
+        let mut any_counted = false;
+        for (a, b) in self.parts.iter().zip(&old.parts) {
+            let (counted, changed) = part_change_counts(a, b, self.w, self.h, same_ncc);
+            if counted > 0 {
+                any_counted = true;
+                if (changed as f32) < 0.6 * counted as f32 {
+                    return false;
+                }
+            }
+        }
+        any_counted
     }
 }
 
-/// Una parte è cambiata se lo è almeno il 60% delle sue tessere con testo.
+/// Conta `(tessere_con_testo, tessere_cambiate)` tra due parti.
 /// Ogni tessera si allinea da sola (±3 px): la curvatura della pagina che
 /// si appiattisce non conta. Una mano copre poche tessere: non basta.
-fn part_changed(a: &[f32], b: &[f32], w: usize, h: usize, same_ncc: f32) -> bool {
+fn part_change_counts(a: &[f32], b: &[f32], w: usize, h: usize, same_ncc: f32) -> (u32, u32) {
     let bd = SIG_BORDER;
     let (nx, ny) = ((w - 2 * bd) / TILE, (h - 2 * bd) / TILE);
     let (tw, th) = ((w - 2 * bd) / nx, (h - 2 * bd) / ny);
@@ -374,7 +383,7 @@ fn part_changed(a: &[f32], b: &[f32], w: usize, h: usize, same_ncc: f32) -> bool
             }
         }
     }
-    counted > 0 && changed as f32 >= 0.6 * counted as f32
+    (counted, changed)
 }
 
 /// NCC massima su piccole traslazioni di `b` rispetto ad `a`, nella tessera
@@ -424,7 +433,10 @@ pub fn skin_fraction(frame: &Rgb, quad: &Quad, book: bool) -> f32 {
         return 0.0;
     };
     let pages: &[(f32, f32)] = if book {
-        &[(0.06, 0.44), (0.56, 0.94)]
+        // Esclude i margini esterni (fino al 9% dello spread = 18% della pagina)
+        // dove poggiano i pollici che tengono aperto il libro e vengono già
+        // rimossi automaticamente da `book::finger_mask`.
+        &[(0.09, 0.45), (0.55, 0.91)]
     } else {
         &[(0.12, 0.88)]
     };

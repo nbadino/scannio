@@ -258,10 +258,12 @@ impl Scanner {
 
         let mut out = Vec::new();
         for (result, ocr) in results.into_iter().zip(ocrs) {
-            // Duplicati sull'hash percettivo (sull'anteprima: stessa pagina).
+            // Duplicati sull'hash percettivo: confronta solo con l'ultimo scatto
+            // (al massimo le ultime 2 pagine) e soglia stretta (<= 2), così due
+            // pagine di testo diverse dello stesso libro non vengono mai scartate.
             let hash = quality::phash(&result.preview);
             if self.options.skip_duplicates
-                && self.hashes.iter().any(|h| quality::hamming(*h, hash) <= 4)
+                && self.hashes.iter().rev().take(2).any(|h| quality::hamming(*h, hash) <= 2)
             {
                 continue;
             }

@@ -28,7 +28,7 @@ use scannio_core::image::{
 };
 use scannio_core::types::{CropMode, Effect, PageAnalysis, ProcessParams};
 
-use crate::{binarize, book, deskew, detect, dewarp, illum, orient, quality};
+use crate::{binarize, book, deskew, detect, dewarp, illum, orient, quality, spread};
 
 /// Lato lungo dell'immagine di analisi.
 const ANALYSIS_SIDE: f32 = 1400.0;
@@ -155,6 +155,86 @@ pub fn process_page_with_quad(
 /// tolte dal margine esterno. Se l'immagine non è uno spread restituisce
 /// una sola pagina, come [`process_page_with_quad`].
 pub fn process_spread(src: &Rgb, params: &ProcessParams, known_quad: Option<Quad>) -> Vec<PageResult> {
+    // Percorso ad alta precisione: rilevamento a due pagine indipendenti +
+    // piega curva + rifinitura ad alta risoluzione + Coons patch per pagina.
+    if params.crop != CropMode::None && known_quad.is_none() {
+        let gray = Gray::from_rgb(src);
+        let cfg = detect::DetectConfig::default();
+        if let Some(coarse) = spread::detect_spread_detailed(&gray, &cfg) {
+            if coarse.confidence >= 0.25 {
+                let sp = spread::refine_spread(&gray, &coarse, 1600);
+                log::debug!(
+                    "spread dettagliato: conf={:.3} sx={:?} dx={:?}",
+                    sp.confidence,
+                    sp.left.quad.corners(),
+                    sp.right.quad.corners()
+                );
+                let build_page = |page: &spread::PageSpread| -> (Geo, Analysis, Gray, PageAnalysis) {
+                    let q = page.quad;
+                    let (pw, ph) = q.size_estimate();
+                    let (ow, oh) = capped_size(pw, ph, 6000);
+                    let rect = [
+                        P::new(0.0, 0.0),
+                        P::new(ow as f32, 0.0),
+                        P::new(ow as f32, oh as f32),
+                        P::new(0.0, oh as f32),
+                    ];
+                    let m = H::from_quad_to_quad(&rect, &q.corners()).unwrap_or_else(H::identity);
+                    let mut geo = Geo {
+                        m,
+                        w: ow as f32,
+                        h: oh as f32,
+                        warp: None,
+                    };
+                    let k = (ANALYSIS_SIDE / geo.w.max(geo.h)).min(1.0);
+                    let side = ((gray.w.max(gray.h) as f32 * k).ceil() as usize).max(64);
+                    let (asrc, ks) = downscale_to(&gray, side);
+                    let an = Analysis { src: asrc, ks, k };
+                    let mut view = render(&geo, &an);
+                    let mut analysis = PageAnalysis {
+                        quad: Some(q),
+                        confidence: sp.confidence,
+                        ..Default::default()
+                    };
+                    if let Some(q) = params.force_quarters {
+                        geo.rot90(q % 4);
+                        view = rotate90_gray(&view, q % 4);
+                        analysis.rotate_quarters = q % 4;
+                    } else if params.auto_rotate {
+                        let o = orient::detect(&view);
+                        analysis.orient_confidence = o.confidence;
+                        if o.quarters != 0 && o.confidence > 0.02 {
+                            geo.rot90(o.quarters);
+                            view = rotate90_gray(&view, o.quarters);
+                            analysis.rotate_quarters = o.quarters;
+                        }
+                    }
+                    (geo, an, view, analysis)
+                };
+
+                let ((l_geo, l_an, l_view, mut l_a), (r_geo, r_an, r_view, mut r_a)) =
+                    rayon::join(|| build_page(&sp.left), || build_page(&sp.right));
+                let upside_down = l_a.rotate_quarters == 2 && r_a.rotate_quarters == 2;
+                let (first, second) = if upside_down {
+                    r_a.book_page = 1;
+                    l_a.book_page = 2;
+                    rayon::join(
+                        || finish(src, params, r_geo, &r_an, r_view, r_a, Some(book::Side::Left)),
+                        || finish(src, params, l_geo, &l_an, l_view, l_a, Some(book::Side::Right)),
+                    )
+                } else {
+                    l_a.book_page = 1;
+                    r_a.book_page = 2;
+                    rayon::join(
+                        || finish(src, params, l_geo, &l_an, l_view, l_a, Some(book::Side::Left)),
+                        || finish(src, params, r_geo, &r_an, r_view, r_a, Some(book::Side::Right)),
+                    )
+                };
+                return vec![first, second];
+            }
+        }
+    }
+
     let (geo, an, view, analysis) = prepare(src, params, known_quad, true);
     let Some(g) = book::find_gutter(&view) else {
         return vec![finish(src, params, geo, &an, view, analysis, None)];

@@ -141,12 +141,54 @@ where
         };
         outer || y >= h - band_y
     };
+    // Stima il colore mediano della carta al centro pagina: la carta antica o
+    // ingiallita cade spesso nell'intervallo YCbCr della pelle, quindi si
+    // mascherano solo pixel che si staccano nettamente dal fondo carta.
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    let step_x = (w / 24).max(1);
+    let step_y = (h / 24).max(1);
+    for y in (h / 5..h * 4 / 5).step_by(step_y) {
+        for x in (w / 4..w * 3 / 4).step_by(step_x) {
+            if let Some(c) = sample(x, y) {
+                // Esclude l'inchiostro scuro dalla stima del fondo carta.
+                if c[0] + c[1] + c[2] > 300.0 {
+                    rs.push(c[0]);
+                    gs.push(c[1]);
+                    bs.push(c[2]);
+                }
+            }
+        }
+    }
+    let paper = if rs.len() >= 8 {
+        let med = |v: &mut Vec<f32>| {
+            let k = v.len() / 2;
+            *v.select_nth_unstable_by(k, |a, b| a.partial_cmp(b).unwrap()).1
+        };
+        Some([med(&mut rs), med(&mut gs), med(&mut bs)])
+    } else {
+        None
+    };
+    let is_finger = |c: [f32; 3]| -> bool {
+        if !is_skin(c) {
+            return false;
+        }
+        match paper {
+            Some(p) => {
+                let d2 = (c[0] - p[0]).powi(2) + (c[1] - p[1]).powi(2) + (c[2] - p[2]).powi(2);
+                d2 > 38.0 * 38.0
+            }
+            None => true,
+        }
+    };
+
     // Convenzione di label_components: 0 = oggetto.
     let mut skin = Gray::new(w, h, 255);
     let mut any = false;
     for y in 0..h {
         for x in 0..w {
-            if in_band(x, y) && sample(x, y).map(is_skin).unwrap_or(false) {
+            if in_band(x, y) && sample(x, y).map(is_finger).unwrap_or(false) {
                 skin.data[y * w + x] = 0;
                 any = true;
             }

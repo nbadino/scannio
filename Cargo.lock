@@ -2070,6 +2070,7 @@ dependencies = [
  "env_logger",
  "image",
  "log",
+ "rayon",
  "scannio-capture",
  "scannio-core",
  "scannio-export",

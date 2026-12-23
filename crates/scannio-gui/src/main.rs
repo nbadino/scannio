@@ -102,6 +102,7 @@ pub struct App {
     live: Option<TextureHandle>,
     live_size: Vec2,
     live_quad: Option<Quad>,
+    live_spread: Option<scannio_vision::SpreadDetection>,
     live_gutter: Option<[P; 2]>,
     guide: Guide,
     fps: f32,
@@ -245,6 +246,7 @@ impl App {
             live: None,
             live_size: Vec2::new(4.0, 3.0),
             live_quad: None,
+            live_spread: None,
             live_gutter: None,
             guide: Guide::Manual,
             fps: 0.0,
@@ -510,7 +512,7 @@ impl App {
     fn drain(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Live { image, quad, gutter, guide, fps } => {
+                Msg::Live { image, quad, spread, gutter, guide, fps } => {
                     let color = ColorImage::from_rgb([image.w, image.h], &image.data);
                     self.live_size = Vec2::new(image.w as f32, image.h as f32);
                     match &mut self.live {
@@ -518,6 +520,7 @@ impl App {
                         None => self.live = Some(ctx.load_texture("live", color, egui::TextureOptions::LINEAR)),
                     }
                     self.live_quad = quad;
+                    self.live_spread = spread;
                     self.live_gutter = gutter;
                     if guide == Guide::Fired && self.guide != Guide::Fired {
                         self.flash = Some(Instant::now());
@@ -1046,9 +1049,10 @@ fn demo_feed(shared: &Arc<Shared>, tx: &Sender<Msg>, jobs: &Sender<Job>, project
         // Anteprima fissa con il riquadro rilevato.
         if let Some(frame) = demo_load("demo/book_spread.jpg") {
             let (small, _) = scannio_core::image::downscale_to(&scannio_core::image::Gray::from_rgb(&frame), 640);
-            let quad = scannio_vision::detect::detect_spread(&small, &Default::default()).map(|d| d.quad);
-            let gutter = quad.as_ref().and_then(|q| workers::gutter_line(&small, q)).map(|(g, _)| g);
-            let _ = t.send(Msg::Live { image: small.to_rgb(), quad, gutter, guide: Guide::Holding(0.65), fps: 8.0 });
+            let spread = scannio_vision::detect_spread_detailed(&small, &Default::default());
+            let quad = spread.as_ref().map(|s| s.quad).or_else(|| scannio_vision::detect::detect_spread(&small, &Default::default()).map(|d| d.quad));
+            let gutter = if spread.is_none() { quad.as_ref().and_then(|q| workers::gutter_line(&small, q)).map(|(g, _)| g) } else { None };
+            let _ = t.send(Msg::Live { image: small.to_rgb(), quad, spread, gutter, guide: Guide::Holding(0.65), fps: 8.0 });
             c.request_repaint();
         }
         for (path, mode, doc) in list {

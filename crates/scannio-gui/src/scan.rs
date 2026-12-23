@@ -226,7 +226,38 @@ fn preview(app: &mut App, ui: &mut egui::Ui) {
     if app.guide != Guide::Manual && app.guide != Guide::NoPage {
         painter.rect_stroke(img, 6.0, Stroke::new(8.0_f32, color));
     }
-    if let Some(q) = app.live_quad {
+    if let Some(sp) = &app.live_spread {
+        // Contorni curvi indipendenti delle due pagine + piega centrale curva.
+        for page in [&sp.left, &sp.right] {
+            let pts: Vec<Pos2> = page.contour.iter().map(|p| to_screen(*p)).collect();
+            if pts.len() >= 3 {
+                painter.add(egui::Shape::closed_line(pts, Stroke::new(2.5_f32, color)));
+            }
+        }
+        // Piega centrale curva tratteggiata.
+        let spine: Vec<Pos2> = sp.spine.iter().map(|p| to_screen(*p)).collect();
+        if spine.len() >= 2 {
+            for seg in spine.windows(2) {
+                painter.add(egui::Shape::dashed_line(&[seg[0], seg[1]], Stroke::new(2.0_f32, WARN), 8.0, 5.0));
+            }
+            painter.text(spine[0] + Vec2::new(0.0, -10.0), Align2::CENTER_BOTTOM, "piega", FontId::proportional(12.0), WARN);
+        }
+        // I 6 vertici principali (4 angoli esterni + 2 estremi piega).
+        let corners = [
+            sp.left.quad.tl,
+            sp.left.quad.tr,
+            sp.right.quad.tr,
+            sp.right.quad.br,
+            sp.left.quad.br,
+            sp.left.quad.bl,
+        ];
+        for (idx, p) in corners.iter().enumerate() {
+            let pos = to_screen(*p);
+            let stroke_col = if idx == 1 || idx == 4 { WARN } else { color };
+            painter.circle_filled(pos, 4.5, Color32::WHITE);
+            painter.circle_stroke(pos, 4.5, Stroke::new(2.0_f32, stroke_col));
+        }
+    } else if let Some(q) = app.live_quad {
         let pts: Vec<Pos2> = q.corners().iter().map(|p| to_screen(*p)).collect();
         // Fuori dal foglio un velo leggero: il foglio risalta.
         painter.add(egui::Shape::convex_polygon(pts.clone(), color.linear_multiply(0.08), Stroke::NONE));
